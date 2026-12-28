@@ -75,69 +75,16 @@ public class HostDeskController : ControllerBase
     [HttpGet("templates")]
     public ActionResult<IEnumerable<TemplateDto>> Templates() => Ok(HostDeskStore.Templates);
 
-    // GET api/hostdesk/messages
-    [HttpGet("messages")]
-    public async Task<ActionResult<IEnumerable<MessageDto>>> Messages()
+    // GET api/hostdesk/managers
+    [HttpGet("managers")]
+    public async Task<ActionResult<IEnumerable<ManagerDto>>> Managers()
     {
         await using var conn = await _store.OpenAsync();
-        await using var cmd = new NpgsqlCommand(@"
-            SELECT m.id, s.guest_name, f.name, m.body, m.sent_at
-            FROM public.hd_messages m
-            JOIN public.hd_stays s ON s.id = m.stay_id
-            JOIN public.hd_flats f ON f.id = s.flat_id
-            ORDER BY m.sent_at DESC
-            LIMIT 20", conn);
-        var list = new List<MessageDto>();
+        await using var cmd = new NpgsqlCommand("SELECT id, name FROM public.hd_managers ORDER BY id", conn);
+        var list = new List<ManagerDto>();
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
-        {
-            list.Add(new MessageDto(
-                reader.GetInt32(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetString(3),
-                reader.GetDateTime(4)));
-        }
+            list.Add(new ManagerDto(reader.GetInt32(0), reader.GetString(1)));
         return list;
-    }
-
-    // POST api/hostdesk/messages
-    [HttpPost("messages")]
-    public async Task<ActionResult<MessageDto>> SendMessage([FromBody] SendMessageRequest request)
-    {
-        var template = HostDeskStore.Templates.FirstOrDefault(t => t.Key == request.TemplateKey);
-        if (template is null)
-            return BadRequest(new { error = "Unknown message template." });
-
-        await using var conn = await _store.OpenAsync();
-
-        string guestName;
-        string flatName;
-        await using (var find = new NpgsqlCommand(@"
-            SELECT s.guest_name, f.name
-            FROM public.hd_stays s
-            JOIN public.hd_flats f ON f.id = s.flat_id
-            WHERE s.id = @id", conn))
-        {
-            find.Parameters.AddWithValue("id", request.StayId);
-            await using var found = await find.ExecuteReaderAsync();
-            if (!await found.ReadAsync())
-                return NotFound(new { error = "Check-in not found." });
-            guestName = found.GetString(0);
-            flatName = found.GetString(1);
-        }
-
-        var body = template.Body.Replace("{guest}", guestName).Replace("{flat}", flatName);
-
-        await using var insert = new NpgsqlCommand(@"
-            INSERT INTO public.hd_messages (stay_id, template_key, body)
-            VALUES (@stay, @key, @body)
-            RETURNING id, sent_at", conn);
-        insert.Parameters.AddWithValue("stay", request.StayId);
-        insert.Parameters.AddWithValue("key", template.Key);
-        insert.Parameters.AddWithValue("body", body);
-        await using var inserted = await insert.ExecuteReaderAsync();
-        await inserted.ReadAsync();
-        return new MessageDto(inserted.GetInt32(0), guestName, flatName, body, inserted.GetDateTime(1));
     }
 }
