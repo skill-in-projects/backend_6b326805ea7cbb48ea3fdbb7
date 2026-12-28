@@ -13,9 +13,62 @@ public class UsageController : ControllerBase
 
     public UsageController(HostDeskStore store) => _store = store;
 
+    // An account counts when at least this many different messages match the rule.
+    private const int MinMessagesPerAccount = 2;
+
     // GET api/hostdesk/usage: people and uses for the rule that is switched on
     [HttpGet]
     public async Task<ActionResult<UsageDto>> Get() => await LoadAsync();
+
+    // GET api/hostdesk/usage/active?days=7: accounts active in the last 7, 14 or 28 days, by size, and the ones that stopped
+    [HttpGet("active")]
+    public async Task<ActionResult<ActiveAccountsDto>> Active([FromQuery] int days = 7)
+    {
+        if (days is not (7 or 14 or 28))
+            return BadRequest(new { error = "Choose 7, 14 or 28 days." });
+
+        await using var conn = await _store.OpenAsync();
+        var rows = new List<(int Id, string Name, int Managers, int Current, int Previous)>();
+        await using (var cmd = new NpgsqlCommand(@"
+            SELECT a.id, a.name,
+                   (SELECT COUNT(*) FROM public.hd_managers mg WHERE mg.account_id = a.id),
+                   COUNT(DISTINCT e.message_id) FILTER (WHERE e.action = 'sent' AND e.created_at >= now() - make_interval(days => @days)),
+                   COUNT(DISTINCT e.message_id) FILTER (WHERE e.action = 'sent'
+                       AND e.created_at >= now() - make_interval(days => @days * 2)
+                       AND e.created_at < now() - make_interval(days => @days))
+            FROM public.hd_accounts a
+            LEFT JOIN public.hd_events e ON e.account_id = a.id
+            GROUP BY a.id, a.name
+            ORDER BY a.name", conn))
+        {
+            cmd.Parameters.AddWithValue("days", days);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                rows.Add((reader.GetInt32(0), reader.GetString(1), (int)reader.GetInt64(2), (int)reader.GetInt64(3), (int)reader.GetInt64(4)));
+            }
+        }
+
+        var sizeBands = new (string Label, int Min, int Max)[] { ("One manager", 1, 1), ("2 to 4 managers", 2, 4), ("5 or more managers", 5, int.MaxValue) };
+        var bySize = sizeBands.Select(band =>
+        {
+            var inBand = rows.Where(r => r.Managers >= band.Min && r.Managers <= band.Max).ToList();
+            return new ActiveSizeDto(band.Label, inBand.Count, inBand.Count(r => r.Current >= MinMessagesPerAccount));
+        }).ToList();
+
+        var lapsed = rows
+            .Where(r => r.Previous >= MinMessagesPerAccount && r.Current < MinMessagesPerAccount)
+            .Select(r => new LapsedAccountDto(r.Id, r.Name))
+            .ToList();
+
+        return new ActiveAccountsDto(
+            days,
+            $"An account is active when at least {MinMessagesPerAccount} different messages were sent in the last {days} days.",
+            rows.Count,
+            rows.Count(r => r.Current >= MinMessagesPerAccount),
+            bySize,
+            lapsed);
+    }
 
     // POST api/hostdesk/usage/rules/{id}/activate: switch which rule counts as a use
     [HttpPost("rules/{id:int}/activate")]
@@ -65,9 +118,6 @@ public class UsageController : ControllerBase
             }
         }
 
-        // An account counts when at least this many different messages match the rule.
-        const int minMessagesPerAccount = 2;
-
         var accounts = new List<AccountUsageDto>();
         await using (var accountCmd = new NpgsqlCommand(@"
             SELECT a.id, a.name,
@@ -90,7 +140,7 @@ public class UsageController : ControllerBase
                     messages,
                     (int)reader.GetInt64(3),
                     (int)reader.GetInt64(4),
-                    messages >= minMessagesPerAccount));
+                    messages >= MinMessagesPerAccount));
             }
         }
 
@@ -131,7 +181,7 @@ public class UsageController : ControllerBase
             managers.Sum(m => m.Uses),
             practiceData,
             managers,
-            minMessagesPerAccount,
+            MinMessagesPerAccount,
             accounts.Count(a => a.Counts),
             accounts,
             editedRate,

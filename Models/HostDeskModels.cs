@@ -23,6 +23,20 @@ public record ManagerUsageDto(int Id, string Name, int Uses, DateTime? LastUse);
 // Messages counts the distinct messages that match the rule; Counts is true when the account reaches the minimum.
 public record AccountUsageDto(int Id, string Name, int Messages, int ActivePeople, int TotalPeople, bool Counts);
 
+// Accounts in one size band: how many there are and how many are active.
+public record ActiveSizeDto(string Size, int Accounts, int Active);
+
+public record LapsedAccountDto(int Id, string Name);
+
+// Active accounts in the last Days days, with the rule written out, split by account size, and the accounts that stopped.
+public record ActiveAccountsDto(
+    int Days,
+    string Rule,
+    int TotalAccounts,
+    int ActiveAccounts,
+    IReadOnlyList<ActiveSizeDto> BySize,
+    IReadOnlyList<LapsedAccountDto> Lapsed);
+
 // How many closed messages are in one group, and how many of them were sent.
 public record EditRateDto(int Messages, int Sent);
 

@@ -34,6 +34,29 @@ public class HostDeskStore
         ("Hila Ron", null, false, "left_without_sending"),
     ];
 
+    // Older practice messages, with how many days ago they were sent, covering 8 weeks.
+    // Seaside keeps sending. Lighthouse sends in the last week. Old Town is a seasonal one-flat host: busy 3 to 4 weeks
+    // ago, quiet since. Harbour Homes was active 9 to 11 days ago, then stopped.
+    private static readonly (int DaysAgo, string Manager, string? Template, bool Edited, string? Outcome)[] PracticeHistory =
+    [
+        (1, "Ana Levi", "arrival", false, "sent"),
+        (4, "Ana Levi", "checkout", true, "sent"),
+        (8, "Ana Levi", "wifi", false, "sent"),
+        (11, "Ana Levi", "arrival", true, "sent"),
+        (15, "Ana Levi", "checkout", false, "sent"),
+        (18, "Ana Levi", "wifi", true, "sent"),
+        (22, "Ana Levi", "arrival", false, "sent"),
+        (25, "Ana Levi", "checkout", false, "sent"),
+        (2, "Fay Moreau", "checkout", false, "sent"),
+        (5, "Fay Moreau", "arrival", false, "sent"),
+        (24, "Chen Wu", "arrival", false, "sent"),
+        (26, "Chen Wu", "arrival", false, "sent"),
+        (50, "Chen Wu", "wifi", false, "sent"),
+        (52, "Chen Wu", "wifi", false, "sent"),
+        (9, "Hila Ron", "wifi", false, "sent"),
+        (11, "Hila Ron", "wifi", false, "sent"),
+    ];
+
     private const string SchemaSql = @"
         CREATE TABLE IF NOT EXISTS public.hd_flats (
             id serial PRIMARY KEY,
@@ -174,6 +197,7 @@ public class HostDeskStore
             await using (var cmd = new NpgsqlCommand(SchemaSql, conn))
                 await cmd.ExecuteNonQueryAsync();
             await SeedPracticeMessagesAsync(conn);
+            await SeedPracticeHistoryAsync(conn);
             _schemaReady = true;
         }
         finally
@@ -203,43 +227,67 @@ public class HostDeskStore
         for (var i = 0; i < PracticeMessages.Length; i++)
         {
             var (manager, templateKey, edited, outcome) = PracticeMessages[i];
-            var opened = start.AddMinutes(30 * i);
-            var template = Templates.FirstOrDefault(t => t.Key == templateKey);
+            await InsertPracticeMessageAsync(conn, stayId, manager, templateKey, edited, outcome, start.AddMinutes(30 * i));
+        }
 
-            int messageId;
-            await using (var insert = new NpgsqlCommand(@"
-                INSERT INTO public.hd_messages (stay_id, template_key, body, status, manager_id, sent_at)
-                VALUES (@stay, @template, @body, 'practice', (SELECT id FROM public.hd_managers WHERE name = @manager), @at)
-                RETURNING id", conn))
-            {
-                insert.Parameters.AddWithValue("stay", stayId);
-                insert.Parameters.AddWithValue("template", template?.Key ?? "");
-                insert.Parameters.AddWithValue("body", template?.Body ?? "");
-                insert.Parameters.AddWithValue("manager", manager);
-                insert.Parameters.AddWithValue("at", opened);
-                messageId = (int)(await insert.ExecuteScalarAsync())!;
-            }
+    }
 
-            var steps = new List<(string Action, DateTime At)> { ("opened", opened) };
-            if (template is not null) steps.Add(("picked_template", opened.AddMinutes(1)));
-            if (edited) steps.Add(("edited", opened.AddMinutes(2)));
-            if (outcome is not null) steps.Add((outcome, opened.AddMinutes(3)));
+    // The history covers 8 weeks, so the Active accounts panel has older activity to compare. Written once.
+    private static async Task SeedPracticeHistoryAsync(NpgsqlConnection conn)
+    {
+        await using (var check = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM public.hd_events WHERE is_practice AND created_at < now() - interval '2 days')", conn))
+        {
+            if ((bool)(await check.ExecuteScalarAsync())!)
+                return;
+        }
 
-            foreach (var (action, at) in steps)
-            {
-                var eventTemplate = action == "opened" ? null : template?.Key;
-                await using var record = new NpgsqlCommand(@"
-                    INSERT INTO public.hd_events (manager_id, action, message_id, account_id, template_key, is_practice, created_at)
-                    VALUES ((SELECT id FROM public.hd_managers WHERE name = @manager), @action, @message,
-                            (SELECT account_id FROM public.hd_managers WHERE name = @manager),
-                            @template, true, @at)", conn);
-                record.Parameters.AddWithValue("manager", manager);
-                record.Parameters.AddWithValue("action", action);
-                record.Parameters.AddWithValue("message", messageId);
-                record.Parameters.AddWithValue("template", (object?)eventTemplate ?? DBNull.Value);
-                record.Parameters.AddWithValue("at", at);
-                await record.ExecuteNonQueryAsync();
-            }
+        int stayId;
+        await using (var stay = new NpgsqlCommand("SELECT id FROM public.hd_stays ORDER BY id LIMIT 1", conn))
+            stayId = (int)(await stay.ExecuteScalarAsync())!;
+
+        var now = DateTime.UtcNow;
+        foreach (var (daysAgo, manager, templateKey, edited, outcome) in PracticeHistory)
+            await InsertPracticeMessageAsync(conn, stayId, manager, templateKey, edited, outcome, now.AddDays(-daysAgo));
+    }
+
+    // Writes one practice message and the actions it went through, starting at "opened".
+    private static async Task InsertPracticeMessageAsync(NpgsqlConnection conn, int stayId, string manager, string? templateKey, bool edited, string? outcome, DateTime opened)
+    {
+        var template = Templates.FirstOrDefault(t => t.Key == templateKey);
+
+        int messageId;
+        await using (var insert = new NpgsqlCommand(@"
+            INSERT INTO public.hd_messages (stay_id, template_key, body, status, manager_id, sent_at)
+            VALUES (@stay, @template, @body, 'practice', (SELECT id FROM public.hd_managers WHERE name = @manager), @at)
+            RETURNING id", conn))
+        {
+            insert.Parameters.AddWithValue("stay", stayId);
+            insert.Parameters.AddWithValue("template", template?.Key ?? "");
+            insert.Parameters.AddWithValue("body", template?.Body ?? "");
+            insert.Parameters.AddWithValue("manager", manager);
+            insert.Parameters.AddWithValue("at", opened);
+            messageId = (int)(await insert.ExecuteScalarAsync())!;
+        }
+
+        var steps = new List<(string Action, DateTime At)> { ("opened", opened) };
+        if (template is not null) steps.Add(("picked_template", opened.AddMinutes(1)));
+        if (edited) steps.Add(("edited", opened.AddMinutes(2)));
+        if (outcome is not null) steps.Add((outcome, opened.AddMinutes(3)));
+
+        foreach (var (action, at) in steps)
+        {
+            var eventTemplate = action == "opened" ? null : template?.Key;
+            await using var record = new NpgsqlCommand(@"
+                INSERT INTO public.hd_events (manager_id, action, message_id, account_id, template_key, is_practice, created_at)
+                VALUES ((SELECT id FROM public.hd_managers WHERE name = @manager), @action, @message,
+                        (SELECT account_id FROM public.hd_managers WHERE name = @manager),
+                        @template, true, @at)", conn);
+            record.Parameters.AddWithValue("manager", manager);
+            record.Parameters.AddWithValue("action", action);
+            record.Parameters.AddWithValue("message", messageId);
+            record.Parameters.AddWithValue("template", (object?)eventTemplate ?? DBNull.Value);
+            record.Parameters.AddWithValue("at", at);
+            await record.ExecuteNonQueryAsync();
         }
     }
 }
