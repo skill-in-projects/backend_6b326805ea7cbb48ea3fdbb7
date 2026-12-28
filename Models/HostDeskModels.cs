@@ -20,4 +20,20 @@ public record RuleDto(int Id, string Name, string[] Actions, bool IsActive);
 
 public record ManagerUsageDto(int Id, string Name, int Uses, DateTime? LastUse);
 
-public record UsageDto(IReadOnlyList<RuleDto> Rules, int People, int Uses, bool PracticeData, IReadOnlyList<ManagerUsageDto> Managers);
+// Messages counts the distinct messages that match the rule; Counts is true when the account reaches the minimum.
+public record AccountUsageDto(int Id, string Name, int Messages, int ActivePeople, int TotalPeople, bool Counts);
+
+// How many closed messages are in one group, and how many of them were sent.
+public record EditRateDto(int Messages, int Sent);
+
+public record UsageDto(
+    IReadOnlyList<RuleDto> Rules,
+    int People,
+    int Uses,
+    bool PracticeData,
+    IReadOnlyList<ManagerUsageDto> Managers,
+    int MinMessagesPerAccount,
+    int CountedAccounts,
+    IReadOnlyList<AccountUsageDto> Accounts,
+    EditRateDto EditedMessages,
+    EditRateDto UneditedMessages);

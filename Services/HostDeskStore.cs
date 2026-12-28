@@ -15,6 +15,25 @@ public class HostDeskStore
         new("wifi", "Wi-Fi details", "Hi {guest}, the Wi-Fi details for {flat} are on the card by the TV. Let us know if you need anything.")
     ];
 
+    // Practice messages for the Usage page: 8 managers in 4 accounts. Each one is a message with its own id.
+    // The outcome says how it closed: "sent", "left_without_sending", or null when it was only opened.
+    private static readonly (string Manager, string? Template, bool Edited, string? Outcome)[] PracticeMessages =
+    [
+        ("Ana Levi", "arrival", false, "sent"),
+        ("Ana Levi", "checkout", true, "sent"),
+        ("Ana Levi", "wifi", false, "sent"),
+        ("Ben Carter", null, false, "left_without_sending"),
+        ("Ben Carter", null, false, "left_without_sending"),
+        ("Dana Kroll", "checkout", false, "left_without_sending"),
+        ("Dana Kroll", "checkout", true, "left_without_sending"),
+        ("Eli Stone", null, false, null),
+        ("Chen Wu", "arrival", true, "sent"),
+        ("Chen Wu", "wifi", false, "left_without_sending"),
+        ("Fay Moreau", "arrival", true, "sent"),
+        ("Fay Moreau", null, false, "left_without_sending"),
+        ("Hila Ron", null, false, "left_without_sending"),
+    ];
+
     private const string SchemaSql = @"
         CREATE TABLE IF NOT EXISTS public.hd_flats (
             id serial PRIMARY KEY,
@@ -52,6 +71,23 @@ public class HostDeskStore
         WHERE NOT EXISTS (SELECT 1 FROM public.hd_managers);
         ALTER TABLE public.hd_messages ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'sent';
         ALTER TABLE public.hd_messages ADD COLUMN IF NOT EXISTS manager_id integer REFERENCES public.hd_managers (id);
+        CREATE TABLE IF NOT EXISTS public.hd_accounts (
+            id serial PRIMARY KEY,
+            name text NOT NULL
+        );
+        INSERT INTO public.hd_accounts (name)
+        SELECT v.name FROM (VALUES ('Seaside Rentals'), ('Old Town Stays'), ('Lighthouse Co'), ('Harbour Homes')) AS v (name)
+        WHERE NOT EXISTS (SELECT 1 FROM public.hd_accounts);
+        ALTER TABLE public.hd_managers ADD COLUMN IF NOT EXISTS account_id integer REFERENCES public.hd_accounts (id);
+        INSERT INTO public.hd_managers (name)
+        SELECT v.name FROM (VALUES ('Gil Amar'), ('Hila Ron')) AS v (name)
+        WHERE NOT EXISTS (SELECT 1 FROM public.hd_managers m WHERE m.name = v.name);
+        UPDATE public.hd_managers m SET account_id = a.id
+        FROM (VALUES ('Ana Levi', 'Seaside Rentals'), ('Ben Carter', 'Seaside Rentals'), ('Dana Kroll', 'Seaside Rentals'),
+                     ('Eli Stone', 'Seaside Rentals'), ('Gil Amar', 'Seaside Rentals'), ('Chen Wu', 'Old Town Stays'),
+                     ('Fay Moreau', 'Lighthouse Co'), ('Hila Ron', 'Harbour Homes')) AS v (name, account)
+        JOIN public.hd_accounts a ON a.name = v.account
+        WHERE m.name = v.name AND m.account_id IS NULL;
         CREATE TABLE IF NOT EXISTS public.hd_events (
             id serial PRIMARY KEY,
             manager_id integer NOT NULL REFERENCES public.hd_managers (id),
@@ -60,35 +96,31 @@ public class HostDeskStore
             is_practice boolean NOT NULL DEFAULT false,
             created_at timestamptz NOT NULL DEFAULT now()
         );
-        INSERT INTO public.hd_events (manager_id, action, created_at, is_practice)
-        SELECT v.mgr, v.action, now() - make_interval(hours => v.hours_ago), true
-        FROM (VALUES
-            (1, 'opened', 30), (1, 'picked_template', 29), (1, 'edited', 28), (1, 'sent', 27),
-            (1, 'opened', 20), (1, 'picked_template', 19), (1, 'sent', 18),
-            (1, 'opened', 10), (1, 'picked_template', 9), (1, 'sent', 8),
-            (2, 'opened', 26), (2, 'left_without_sending', 25), (2, 'opened', 15), (2, 'left_without_sending', 14),
-            (2, 'opened', 6), (2, 'left_without_sending', 5), (2, 'opened', 2), (2, 'left_without_sending', 1),
-            (3, 'opened', 24), (3, 'picked_template', 23), (3, 'sent', 22),
-            (3, 'opened', 12), (3, 'picked_template', 11), (3, 'sent', 10),
-            (4, 'opened', 9), (4, 'left_without_sending', 8),
-            (5, 'opened', 4),
-            (6, 'opened', 21), (6, 'picked_template', 20), (6, 'edited', 19), (6, 'sent', 18),
-            (6, 'opened', 7), (6, 'left_without_sending', 6)
-        ) AS v (mgr, action, hours_ago)
-        WHERE NOT EXISTS (SELECT 1 FROM public.hd_events);
+        ALTER TABLE public.hd_events ADD COLUMN IF NOT EXISTS account_id integer REFERENCES public.hd_accounts (id);
+        ALTER TABLE public.hd_events ADD COLUMN IF NOT EXISTS template_key text;
+        UPDATE public.hd_events e SET account_id = m.account_id
+        FROM public.hd_managers m
+        WHERE m.id = e.manager_id AND e.account_id IS NULL;
+        UPDATE public.hd_events e SET template_key = NULLIF(msg.template_key, '')
+        FROM public.hd_messages msg
+        WHERE msg.id = e.message_id AND e.template_key IS NULL AND e.action <> 'opened';
         CREATE TABLE IF NOT EXISTS public.hd_usage_rules (
             id serial PRIMARY KEY,
             name text NOT NULL,
             actions text[] NOT NULL,
             is_active boolean NOT NULL DEFAULT false
         );
+        DELETE FROM public.hd_usage_rules r USING public.hd_usage_rules k
+        WHERE r.name = k.name AND r.id > k.id;
         INSERT INTO public.hd_usage_rules (name, actions, is_active)
-        VALUES
+        SELECT v.name, v.actions, v.is_active
+        FROM (VALUES
             ('Any action', ARRAY['opened', 'picked_template', 'edited', 'sent', 'left_without_sending']::text[], true),
             ('Opened a message', ARRAY['opened']::text[], false),
             ('Sent a message', ARRAY['sent']::text[], false),
             ('Picked a template or sent', ARRAY['picked_template', 'sent']::text[], false)
-        ;
+        ) AS v (name, actions, is_active)
+        WHERE NOT EXISTS (SELECT 1 FROM public.hd_usage_rules);
         ";
 
     private readonly string _connectionString;
@@ -118,12 +150,15 @@ public class HostDeskStore
         }
     }
 
-    // Saves one raw action (who, what, when, which message). No message text or guest names are stored here.
+    // Saves one raw action: who, what, when, which message, and the manager's account and the message's template.
+    // No message text or guest names are stored here.
     public static async Task RecordEventAsync(NpgsqlConnection conn, int managerId, string action, int messageId)
     {
         await using var cmd = new NpgsqlCommand(@"
-            INSERT INTO public.hd_events (manager_id, action, message_id)
-            VALUES (@manager, @action, @message)", conn);
+            INSERT INTO public.hd_events (manager_id, action, message_id, account_id, template_key)
+            VALUES (@manager, @action, @message,
+                    (SELECT account_id FROM public.hd_managers WHERE id = @manager),
+                    (SELECT NULLIF(template_key, '') FROM public.hd_messages WHERE id = @message))", conn);
         cmd.Parameters.AddWithValue("manager", managerId);
         cmd.Parameters.AddWithValue("action", action);
         cmd.Parameters.AddWithValue("message", messageId);
@@ -136,13 +171,75 @@ public class HostDeskStore
         try
         {
             if (_schemaReady) return;
-            await using var cmd = new NpgsqlCommand(SchemaSql, conn);
-            await cmd.ExecuteNonQueryAsync();
+            await using (var cmd = new NpgsqlCommand(SchemaSql, conn))
+                await cmd.ExecuteNonQueryAsync();
+            await SeedPracticeMessagesAsync(conn);
             _schemaReady = true;
         }
         finally
         {
             _schemaLock.Release();
+        }
+    }
+
+    // Writes the practice messages and their actions once. Practice messages get the status "practice", so they
+    // stay out of Recent messages.
+    private static async Task SeedPracticeMessagesAsync(NpgsqlConnection conn)
+    {
+        await using (var check = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM public.hd_events WHERE is_practice AND message_id IS NOT NULL)", conn))
+        {
+            if ((bool)(await check.ExecuteScalarAsync())!)
+                return;
+        }
+
+        await using (var clear = new NpgsqlCommand("DELETE FROM public.hd_events WHERE is_practice AND message_id IS NULL", conn))
+            await clear.ExecuteNonQueryAsync();
+
+        int stayId;
+        await using (var stay = new NpgsqlCommand("SELECT id FROM public.hd_stays ORDER BY id LIMIT 1", conn))
+            stayId = (int)(await stay.ExecuteScalarAsync())!;
+
+        var start = DateTime.UtcNow.AddMinutes(-30 * PracticeMessages.Length);
+        for (var i = 0; i < PracticeMessages.Length; i++)
+        {
+            var (manager, templateKey, edited, outcome) = PracticeMessages[i];
+            var opened = start.AddMinutes(30 * i);
+            var template = Templates.FirstOrDefault(t => t.Key == templateKey);
+
+            int messageId;
+            await using (var insert = new NpgsqlCommand(@"
+                INSERT INTO public.hd_messages (stay_id, template_key, body, status, manager_id, sent_at)
+                VALUES (@stay, @template, @body, 'practice', (SELECT id FROM public.hd_managers WHERE name = @manager), @at)
+                RETURNING id", conn))
+            {
+                insert.Parameters.AddWithValue("stay", stayId);
+                insert.Parameters.AddWithValue("template", template?.Key ?? "");
+                insert.Parameters.AddWithValue("body", template?.Body ?? "");
+                insert.Parameters.AddWithValue("manager", manager);
+                insert.Parameters.AddWithValue("at", opened);
+                messageId = (int)(await insert.ExecuteScalarAsync())!;
+            }
+
+            var steps = new List<(string Action, DateTime At)> { ("opened", opened) };
+            if (template is not null) steps.Add(("picked_template", opened.AddMinutes(1)));
+            if (edited) steps.Add(("edited", opened.AddMinutes(2)));
+            if (outcome is not null) steps.Add((outcome, opened.AddMinutes(3)));
+
+            foreach (var (action, at) in steps)
+            {
+                var eventTemplate = action == "opened" ? null : template?.Key;
+                await using var record = new NpgsqlCommand(@"
+                    INSERT INTO public.hd_events (manager_id, action, message_id, account_id, template_key, is_practice, created_at)
+                    VALUES ((SELECT id FROM public.hd_managers WHERE name = @manager), @action, @message,
+                            (SELECT account_id FROM public.hd_managers WHERE name = @manager),
+                            @template, true, @at)", conn);
+                record.Parameters.AddWithValue("manager", manager);
+                record.Parameters.AddWithValue("action", action);
+                record.Parameters.AddWithValue("message", messageId);
+                record.Parameters.AddWithValue("template", (object?)eventTemplate ?? DBNull.Value);
+                record.Parameters.AddWithValue("at", at);
+                await record.ExecuteNonQueryAsync();
+            }
         }
     }
 }
